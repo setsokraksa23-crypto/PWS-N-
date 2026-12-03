@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PWS Nº Extractor</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  body{font-family:Arial,sans-serif;margin:0;background:#f4f6f9;color:#222}
+  header{background:#1f4e78;color:#fff;padding:16px 24px}
+  header h1{margin:0;font-size:20px} header p{margin:4px 0 0;font-size:13px;opacity:.85}
+  main{max-width:900px;margin:20px auto;padding:0 16px}
+  .card{background:#fff;border-radius:8px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+  button{background:#1f4e78;color:#fff;border:0;padding:9px 16px;border-radius:5px;cursor:pointer;font-size:14px}
+  button:disabled{background:#9aa9b8;cursor:not-allowed} button.sec{background:#6b7785}
+  .bar{height:14px;background:#e1e6ec;border-radius:7px;overflow:hidden;margin:10px 0 4px}
+  .bar div{height:100%;width:0;background:#2e8b57;transition:width .2s}
+  .stats{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}
+  .stat{background:#eef3f8;border-radius:6px;padding:8px 14px;font-size:13px} .stat b{display:block;font-size:20px}
+  table{border-collapse:collapse;width:100%;font-size:13px} th,td{border-bottom:1px solid #e3e7ec;padding:6px 8px;text-align:left}
+  th{background:#1f4e78;color:#fff;position:sticky;top:0} .scroll{max-height:420px;overflow:auto}
+  .warn{background:#fff4e0} .dup{background:#fde3e3} small{color:#667}
+  input[type=text]{padding:4px 6px;font-family:monospace;width:170px}
+</style>
+</head>
+<body>
+<header><h1>PWS Nº Extractor</h1><p>Upload a scanned Delivery Note PDF → read the Shipment Nº (PWS) on every page → export Excel</p></header>
+<main>
+  <div class="card">
+    <input type="file" id="file" accept="application/pdf">
+    <button id="go" disabled>Start</button>
+    <button id="stop" class="sec" disabled>Stop</button>
+    <div class="bar"><div id="fill"></div></div>
+    <small id="status">Choose a PDF file (needs internet to load the OCR engine on first run).</small>
+    <div class="stats">
+      <div class="stat">Pages<b id="sPages">0</b></div>
+      <div class="stat">PWS found<b id="sFound">0</b></div>
+      <div class="stat">To check<b id="sCheck">0</b></div>
+      <div class="stat">Duplicates<b id="sDup">0</b></div>
+    </div>
+  </div>
+  <div class="card">
+    <button id="export" disabled>Export Excel</button>
+    <small> Excel has one column: PWS Nº. Rows marked orange/red need a check — you can edit them below before exporting.</small>
+    <div class="scroll" style="margin-top:10px">
+      <table><thead><tr><th>Page</th><th>PWS Nº</th><th>Note</th></tr></thead><tbody id="rows"></tbody></table>
+    </div>
+  </div>
+</main>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const $=id=>document.getElementById(id);
+let pdf=null, fileName='', results=[], stopFlag=false;
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0]; if(!f)return;
+  fileName=f.name.replace(/\.pdf$/i,'');
+  pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;
+  $('sPages').textContent=pdf.numPages; $('go').disabled=false;
+  $('status').textContent=`${f.name} loaded — ${pdf.numPages} pages. Press Start.`;
+};
+
+function clean(raw){
+  // find "PWS<prefix>-<8 digits>" tolerating OCR noise
+  const m=raw.match(/PW[S5][\w\s{|!]{3,8}?-\s*([\dOolI|!{]{8})/i); if(!m)return null;
+  const fix=s=>s.replace(/[Oo]/g,'0').replace(/[lI|!{t]/g,'1');
+  const pre=fix(m[0].replace(/^PW[S5]/i,'').replace(/-.*$/,'').replace(/\s/g,''));
+  const num=fix(m[1]);
+  if(!/^\d{4}$/.test(pre)||!/^\d{8}$/.test(num))return {v:`PWS${pre}-${num}`,ok:false};
+  return {v:`PWS${pre}-${num}`,ok:true};
+}
+
+async function ocrPage(worker,n){
+  const page=await pdf.getPage(n);
+  const vp=page.getViewport({scale:2});
+  const c=document.createElement('canvas'); c.width=vp.width; c.height=vp.height;
+  await page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
+  const w=c.width,h=c.height, y=Math.floor(h*.27), ch=Math.floor(h*.16);
+  const c2=document.createElement('canvas'); c2.width=Math.floor(w*.65); c2.height=ch;
+  c2.getContext('2d').drawImage(c,0,y,c2.width,ch,0,0,c2.width,ch);
+  const {data}=await worker.recognize(c2);
+  return data.text;
+}
+
+$('go').onclick=async()=>{
+  $('go').disabled=true; $('stop').disabled=false; $('export').disabled=true; stopFlag=false; results=[];
+  $('status').textContent='Loading OCR engine…';
+  const worker=await Tesseract.createWorker('eng');
+  await worker.setParameters({tessedit_pageseg_mode:'6'});
+  for(let n=1;n<=pdf.numPages&&!stopFlag;n++){
+    let text=''; try{text=await ocrPage(worker,n);}catch(err){text='';}
+    const r=clean(text);
+    results.push({page:n,pws:r?r.v:'',ok:r?r.ok:false,raw:text});
+    $('fill').style.width=(n/pdf.numPages*100)+'%';
+    $('status').textContent=`Reading page ${n} / ${pdf.numPages}`;
+    if(n%10===0||n===pdf.numPages)render();
+  }
+  await worker.terminate(); render();
+  $('status').textContent=stopFlag?'Stopped.':'Done. Review orange/red rows, then export.';
+  $('go').disabled=false; $('stop').disabled=true; $('export').disabled=results.length===0;
+};
+$('stop').onclick=()=>{stopFlag=true};
+
+function dupSet(){
+  const c={}; results.forEach(r=>{if(r.pws)c[r.pws]=(c[r.pws]||0)+1});
+  return new Set(Object.keys(c).filter(k=>c[k]>1));
+}
+function render(){
+  const d=dupSet(); let found=0,check=0;
+  const html=results.map((r,i)=>{
+    let cls='',note='';
+    if(!r.pws){cls='warn';note='No PWS found (continuation page?)';check++;}
+    else{found++;
+      if(!r.ok){cls='warn';note='Unclear read — please check';check++;}
+      if(d.has(r.pws)){cls='dup';note='Duplicate — please check';check++;}}
+    return `<tr class="${cls}"><td>${r.page}</td><td><input type="text" value="${r.pws}" data-i="${i}"></td><td>${note}</td></tr>`;
+  }).join('');
+  $('rows').innerHTML=html;
+  $('rows').querySelectorAll('input').forEach(inp=>inp.onchange=()=>{results[+inp.dataset.i].pws=inp.value.trim();results[+inp.dataset.i].ok=true;render();});
+  $('sFound').textContent=found; $('sCheck').textContent=check; $('sDup').textContent=d.size;
+}
+
+$('export').onclick=()=>{
+  const rows=[['PWS Nº'],...results.filter(r=>r.pws).map(r=>[r.pws])];
+  const ws=XLSX.utils.aoa_to_sheet(rows); ws['!cols']=[{wch:22}];
+  const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,ws,'PWS');
+  XLSX.writeFile(wb,`${fileName||'PWS'}_PWS_Numbers.xlsx`);
+};
+</script>
+</body>
+</html>
